@@ -619,6 +619,9 @@ final class MuseAppModel: ObservableObject {
     @Published var minimalMode = UserDefaults.standard.bool(forKey: "PalAgain.minimalMode") {
         didSet { UserDefaults.standard.set(minimalMode, forKey: "PalAgain.minimalMode") }
     }
+    @Published var clockStandbyEnabled = UserDefaults.standard.bool(forKey: "PalAgain.clockStandby") {
+        didSet { UserDefaults.standard.set(clockStandbyEnabled, forKey: "PalAgain.clockStandby") }
+    }
     /// Оформление, зафиксированное владельцем в Настройках; поверх системного.
     @Published var appearanceMode = MuseAppearanceMode.stored {
         didSet {
@@ -2978,7 +2981,9 @@ struct MuseAppView: View {
             MuseTheme.background.ignoresSafeArea()
             if model.isPaired {
                 Group {
-                    if model.minimalMode {
+                    if model.clockStandbyEnabled {
+                        MuseClockStandbyView(model: model, call: model.voiceCall)
+                    } else if model.minimalMode {
                         MuseMinimalStageView(model: model, call: model.voiceCall)
                     } else {
                         MuseMainTabs(model: model)
@@ -6639,6 +6644,8 @@ private struct MuseSettingsView: View {
                     Text(PalL10n.text("settings.interface.hint"))
                         .font(.caption)
                         .foregroundColor(MuseTheme.secondary)
+                    Toggle(PalL10n.text("Clock standby"), isOn: $model.clockStandbyEnabled)
+                        .disabled(model.voiceCall.phase.isActive)
                     HStack(spacing: 12) {
                         Text(PalL10n.text("settings.appearance.title"))
                             .font(.subheadline.weight(.semibold))
@@ -8634,5 +8641,197 @@ private struct MuseMinimalStageView: View {
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
+    }
+}
+
+//  MuseClockStandbyView.swift
+//  Pal Again (fork: jessevirgil/muse-gadget-ios)
+//
+//  A third, clock-first standby interface, modeled on the echo-muse Echo Show
+//  standby screen: giant time, date underneath, the Muse avatar in a circle
+//  beside it, a live status line, and one "Tap to talk" pill. The wake word
+//  keeps listening underneath; when a call becomes active the view hands the
+//  screen to the existing Modern stage (MuseMinimalStageView) and returns to
+//  the clock when the call ends.
+//
+//  INTEGRATION: this file is written to be appended to App/Sources/UI/MuseAppView.swift
+//  (same file, so it can use that file's private helpers: MuseAvatarFace,
+//  MuseSettingsCover, MuseMinimalStageView). It needs three small edits in
+//  that file — model flag, root branch, settings toggle — listed in
+//  INTEGRATION.md in this folder. No .pbxproj change is needed when appended.
+//
+//  APIs used (all verified against upstream v2.2 sources, Dec 21, 2026):
+//    model.clockStandbyEnabled  — added by the integration patch (UserDefaults "PalAgain.clockStandby")
+//    model.openVoiceCall        — same action the existing call buttons use
+//    model.isCallReady          — gates the talk pill
+//    model.runtimeState == .registered — online check, as in MuseMinimalStageView
+//    model.heyMuseEnabled / model.heyMuseListening — wake-word status line
+//    model.isSettingsOpen       — settings sheet, presented like MuseMinimalStageView does
+//    call.phase / call.phase.isActive — call state; active calls delegate to the stage view
+
+private struct MuseClockStandbyView: View {
+    @ObservedObject var model: MuseAppModel
+    @ObservedObject var call: MuseVoiceCall
+
+    /// Manual night-dim override; nil = follow the clock (dim 22:00–07:00).
+    @State private var nightDimOverride: Bool? = nil
+
+    private var isOnline: Bool { model.runtimeState == .registered }
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "h:mm"
+        return f
+    }()
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEEE, MMMM d"
+        return f
+    }()
+
+    private func isNight(_ date: Date) -> Bool {
+        let hour = Calendar.current.component(.hour, from: date)
+        return hour >= 22 || hour < 7
+    }
+
+    private var statusText: String {
+        if !isOnline { return PalL10n.text("Connecting…") }
+        if model.heyMuseEnabled && model.heyMuseListening {
+            return PalL10n.text("Listening for \u{201C}Hey Muse\u{201D}")
+        }
+        if model.heyMuseEnabled { return PalL10n.text("Say \u{201C}Hey Muse\u{201D}") }
+        return PalL10n.text("Tap to talk")
+    }
+
+    var body: some View {
+        if call.phase.isActive {
+            // A live call gets the full existing call surface; the clock
+            // returns on its own when the call ends.
+            MuseMinimalStageView(model: model, call: call)
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                let night = nightDimOverride ?? isNight(timeline.date)
+                clockFace(now: timeline.date, night: night)
+            }
+            .sheet(isPresented: $model.isSettingsOpen) {
+                MuseSettingsCover(model: model)
+            }
+        }
+    }
+
+    private func clockFace(now: Date, night: Bool) -> some View {
+        GeometryReader { geo in
+            let wide = geo.size.width > geo.size.height
+            let avatarSide = min(geo.size.width, geo.size.height) * (wide ? 0.34 : 0.30)
+            ZStack {
+                model.avatarBackgroundColor.ignoresSafeArea()
+
+                if wide {
+                    HStack(alignment: .center, spacing: geo.size.width * 0.05) {
+                        clockText(now: now, night: night)
+                        avatarCircle(side: avatarSide)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(alignment: .center, spacing: 22) {
+                        avatarCircle(side: avatarSide)
+                        clockText(now: now, night: night)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                // Corner controls, echo-muse style: night dim (leading),
+                // settings (trailing). Kept small and quiet.
+                VStack {
+                    HStack {
+                        Button {
+                            nightDimOverride = !(nightDimOverride ?? isNight(now))
+                        } label: {
+                            Image(systemName: night ? "sun.max.fill" : "moon.fill")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.75))
+                                .frame(width: 40, height: 40)
+                        }
+                        .accessibilityLabel(PalL10n.text("Night dim"))
+                        Spacer()
+                        Button { model.isSettingsOpen = true } label: {
+                            Image(systemName: "gearshape.fill")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.75))
+                                .frame(width: 40, height: 40)
+                        }
+                        .accessibilityLabel(PalL10n.text("Settings"))
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
+
+                if night {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    private func clockText(now: Date, night: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(Self.timeFormatter.string(from: now))
+                .font(.system(size: 110, weight: .bold, design: .rounded))
+                .foregroundColor(.white.opacity(night ? 0.85 : 1))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+            Text(Self.dateFormatter.string(from: now))
+                .font(.system(size: 24, weight: .medium, design: .rounded))
+                .foregroundColor(.white.opacity(0.75))
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isOnline ? Color(red: 0.18, green: 0.84, blue: 0.44) : Color.yellow)
+                    .frame(width: 9, height: 9)
+                Text(statusText)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .padding(.top, 10)
+            talkPill
+                .padding(.top, 14)
+        }
+    }
+
+    private var talkPill: some View {
+        Button(action: model.openVoiceCall) {
+            HStack(spacing: 9) {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 17, weight: .bold))
+                Text(PalL10n.text("Tap to talk"))
+                    .font(.system(size: 18, weight: .bold))
+            }
+            .foregroundColor(Color(red: 0.05, green: 0.16, blue: 0.12))
+            .padding(.horizontal, 26)
+            .padding(.vertical, 13)
+            .background(Color(red: 0.55, green: 0.93, blue: 0.78))
+            .clipShape(Capsule())
+            .opacity(model.isCallReady ? 1 : 0.4)
+        }
+        .disabled(!model.isCallReady)
+        .accessibilityLabel(PalL10n.text("Tap to talk"))
+    }
+
+    private func avatarCircle(side: CGFloat) -> some View {
+        MuseAvatarFace(model: model)
+            .frame(width: side, height: side)
+            .clipShape(Circle())
+            .overlay(
+                Circle().stroke(Color.white.opacity(0.25), lineWidth: 2)
+            )
+            .shadow(color: .black.opacity(0.35), radius: 18, y: 6)
     }
 }
